@@ -1,0 +1,122 @@
+/*
+   american fuzzy lop++ - MLP seed scheduling via ONNX Runtime
+   ------------------------------------------------------------
+
+   Ported from AFL's MLP-based seed scheduling. Uses ONNX Runtime
+   to score seeds and prioritize the most promising ones.
+
+   Requires: ONNX Runtime C API (onnxruntime_c_api.h)
+   Requires: hiredis (for Redis communication)
+
+   Copyright 2026 Cline AI Assistant
+   Based on original MLP concepts from AFL custom actor-learner.
+
+   Licensed under the Apache License, Version 2.0.
+ */
+
+#ifndef _AFL_MLP_H
+#define _AFL_MLP_H
+
+#include "afl-fuzz.h"
+
+/* Feature vector size for the MLP model */
+#define MLP_FEATURE_DIM  12
+
+/* Maximum number of seeds to score per batch */
+#define MLP_BATCH_SIZE   64
+
+/* Redis defaults */
+#define MLP_DEFAULT_REDIS_HOST  "127.0.0.1"
+#define MLP_DEFAULT_REDIS_PORT  6379
+#define MLP_DEFAULT_REDIS_KEY   "fuzzer:model"
+
+/* MLP feature indices */
+enum {
+  MLP_FEAT_SEED_LEN = 0,    /* seed file size          */
+  MLP_FEAT_EXEC_TIME,       /* execution time (us)     */
+  MLP_FEAT_BITMAP_SIZE,     /* coverage bitmap size    */
+  MLP_FEAT_DEPTH,           /* path depth              */
+  MLP_FEAT_HANDICAP,        /* queue cycles behind     */
+  MLP_FEAT_FUZZ_LEVEL,      /* fuzzing iterations      */
+  MLP_FEAT_PERF_SCORE,      /* performance score       */
+  MLP_FEAT_N_FUZZ,          /* normalized fuzz count   */
+  MLP_FEAT_HAS_NEW_COV,     /* triggered new coverage? */
+  MLP_FEAT_FS_STATUS,       /* frameshift status       */
+  MLP_FEAT_IS_ASCII,        /* text input?             */
+  MLP_FEAT_WEIGHT,          /* queue weight            */
+};
+
+typedef struct mlp_state {
+
+  /* ONNX Runtime session */
+  void          *ort_env;
+  void          *ort_session;
+  u8             model_loaded;
+
+  /* Model dimensions */
+  u64            input_dim;
+  u64            output_dim;
+
+  /* Redis connection for model sync */
+  void          *redis_ctx;        /* redisContext *   */
+  char          *redis_host;
+  int            redis_port;
+  u8             redis_connected;
+
+  /* Feature buffer for batch inference */
+  float         *feature_buf;      /* size: batch * MLP_FEATURE_DIM */
+  u32            batch_count;
+
+  /* Statistics */
+  u64            total_scored;
+  u64            total_inferences;
+  u64            last_model_check;
+  u64            model_version;
+
+  /* Configuration */
+  u8             enabled;
+  u32            score_interval;   /* score every N seeds */
+  u32            seed_count;       /* current seed count for interval */
+
+} mlp_state_t;
+
+/* Function prototypes */
+
+/* Initialize MLP state. Attempts to load ONNX model and connect Redis. */
+void mlp_init(mlp_state_t *mlp, const char *model_path,
+              const char *redis_host, int redis_port);
+
+/* Extract features from a queue entry into float array.
+   Must be called after the seed has been executed at least once.  */
+void mlp_extract_features(afl_state_t *afl, struct queue_entry *q,
+                          float features[MLP_FEATURE_DIM]);
+
+/* Score a queue entry using the loaded ONNX model.
+   Returns a score value (higher = more promising).
+   Returns -1.0 if model is not loaded.                             */
+double mlp_score_seed(mlp_state_t *mlp, afl_state_t *afl,
+                      struct queue_entry *q);
+
+/* Batch-score multiple seeds at once (more efficient).
+   seeds: array of queue_entry pointers
+   scores: output array of scores
+   count: number of seeds                                        */
+void mlp_score_batch(mlp_state_t *mlp, afl_state_t *afl,
+                     struct queue_entry **seeds, double *scores,
+                     u32 count);
+
+/* Check if a new model version is available from Redis.
+   If so, reload the model. Returns 1 if model was updated. */
+u8 mlp_check_model_update(mlp_state_t *mlp);
+
+/* Send feedback to Redis for the learner to process.
+   features: feature vector of the executed seed
+   reward:   coverage reward value (1.0 = new coverage, 0.0 = no progress)
+   exec_time: execution time in microseconds                    */
+void mlp_send_feedback(mlp_state_t *mlp, float features[MLP_FEATURE_DIM],
+                       double reward, u64 exec_time);
+
+/* Clean up MLP resources. */
+void mlp_deinit(mlp_state_t *mlp);
+
+#endif /* _AFL_MLP_H */

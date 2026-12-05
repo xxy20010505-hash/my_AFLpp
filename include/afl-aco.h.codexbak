@@ -1,0 +1,100 @@
+/*
+   american fuzzy lop++ - ACO mutation operator scheduling
+   --------------------------------------------------------
+
+   Ported from AFL's aco.h. Ant Colony Optimization for selecting
+   mutation operators in the havoc stage.
+
+   Copyright 2026 Cline AI Assistant
+   Based on original ACO concepts from AFL custom actor-learner.
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+ */
+
+#ifndef _AFL_ACO_H
+#define _AFL_ACO_H
+
+#include "afl-fuzz.h"
+#include "afl-mutations.h"
+
+/* ACO operator count — maps to AFL++ MUT_* enum subset */
+#define ACO_OP_NUM 17
+
+/* ACO operator indices */
+enum {
+  ACO_FLIP_1 = 0,       /* MUT_FLIPBIT                      */
+  ACO_FLIP_2,           /* MUT_FLIPBIT x2                   */
+  ACO_FLIP_4,           /* MUT_FLIPBIT x4                   */
+  ACO_FLIP_8,           /* MUT_FLIP8                        */
+  ACO_FLIP_16,          /* MUT_FLIPBIT covering 2 bytes     */
+  ACO_FLIP_32,          /* MUT_FLIPBIT covering 4 bytes     */
+  ACO_ARITH_8,          /* MUT_ARITH8 / MUT_ARITH8_         */
+  ACO_ARITH_16,         /* MUT_ARITH16 / MUT_ARITH16_       */
+  ACO_ARITH_32,         /* MUT_ARITH32 / MUT_ARITH32_       */
+  ACO_INTEREST_8,       /* MUT_INTERESTING8                  */
+  ACO_INTEREST_16,      /* MUT_INTERESTING16/16BE            */
+  ACO_INTEREST_32,      /* MUT_INTERESTING32/32BE            */
+  ACO_EXTRAS,           /* MUT_EXTRA_* / MUT_AUTO_EXTRA_*   */
+  ACO_BLK_DEL,          /* MUT_DEL / MUT_DELONE              */
+  ACO_BLK_INS,          /* MUT_CLONE_COPY / MUT_CLONE_FIXED  */
+  ACO_BLK_OVER,         /* MUT_OVERWRITE_COPY/FIXED          */
+  ACO_SPLICE,           /* MUT_SPLICE_*                      */
+};
+
+/* ACO pheromone data for each swarm particle */
+typedef struct aco_swarm_state {
+  double pheromone[ACO_OP_NUM];   /* pheromone value per operator */
+  double weight[ACO_OP_NUM];      /* probability weight           */
+  u64    total_selected;          /* times this swarm selected    */
+  u64    op_selected[ACO_OP_NUM]; /* times each op selected       */
+  u64    op_success[ACO_OP_NUM];  /* times each op found new cov  */
+  u64    total_new_cov;           /* total new coverage events    */
+} aco_swarm_state_t;
+
+/* ACO global state — integrated into afl_state */
+typedef struct aco_state {
+  aco_swarm_state_t swarms[5];    /* 5 swarm particles             */
+
+  u32   current_swarm;            /* active swarm index            */
+  u32   current_operator;         /* last selected operator        */
+  u32   last_stage_cur;           /* stage_cur at last select      */
+  u64   last_queued_items;        /* queued_items at last select   */
+
+  u64   iteration;                /* total ACO iterations          */
+  u8    initialized;              /* has been initialized?         */
+  u8    enabled;                  /* ACO scheduling active?        */
+
+  /* Configuration */
+  double evaporation_rate;        /* pheromone decay (default 0.05) */
+  double alpha;                   /* pheromone influence weight     */
+  double beta;                    /* heuristic influence weight     */
+  double epsilon;                 /* random exploration ratio       */
+} aco_state_t;
+
+/* Function prototypes */
+
+/* Initialize ACO state. Must be called before fuzzing. */
+void aco_init(aco_state_t *aco);
+
+/* Select next mutation operator using ACO pheromone roulette wheel.
+   Returns the selected ACO operator index (0..ACO_OP_NUM-1).       */
+u32 aco_choose_operator(aco_state_t *aco, u64 rand_val);
+
+/* Update pheromones after a fuzzing iteration.
+   found_new:  1 if the mutation produced new coverage
+   op_index:   the ACO operator that was used                          */
+void aco_update(aco_state_t *aco, u32 op_index, u8 found_new);
+
+/* Decay pheromones periodically (called every ~N iterations). */
+void aco_decay(aco_state_t *aco);
+
+/* Get a summary string for logging/UI. Writes into buf[max_len]. */
+void aco_get_summary(aco_state_t *aco, char *buf, u32 max_len);
+
+/* Map ACO operator index to one or more concrete MUT_* operations.
+   out_mut[3] will be filled with up to 3 MUT_* values.
+   Returns the number of mutations to apply (1-3).                    */
+u32 aco_op_to_mut(u32 aco_op, u64 rand_val, u32 out_mut[3]);
+
+#endif /* _AFL_ACO_H */

@@ -1,0 +1,336 @@
+/*
+   american fuzzy lop++ - ACO mutation operator scheduling
+   --------------------------------------------------------
+
+   Ant Colony Optimization implementation for selecting
+   mutation operators during the havoc stage.
+
+   Ported from AFL's aco.c.
+
+   Copyright 2026 Cline AI Assistant
+   Licensed under the Apache License, Version 2.0.
+ */
+
+#include "afl-fuzz.h"
+#include "afl-mutations.h"
+#include "afl-aco.h"
+#include <math.h>
+#include <string.h>
+
+#ifndef MIN
+  #define MIN(a, b) ((a) < (b) ? (a) : (b))
+#endif
+#ifndef MAX
+  #define MAX(a, b) ((a) > (b) ? (a) : (b))
+#endif
+
+/* Default configuration */
+#define ACO_EVAPORATION_DEFAULT  0.05
+#define ACO_ALPHA_DEFAULT        1.0
+#define ACO_BETA_DEFAULT         0.5
+#define ACO_EPSILON_DEFAULT      0.10
+#define ACO_DECAY_INTERVAL       5000
+#define ACO_PHEROMONE_MIN        0.01
+#define ACO_PHEROMONE_MAX        10.0
+#define ACO_INIT_PHEROMONE       1.0
+
+/* Initialize a single swarm particle */
+static void aco_swarm_init(aco_swarm_state_t *sw) {
+
+  memset(sw, 0, sizeof(aco_swarm_state_t));
+  for (u32 i = 0; i < ACO_OP_NUM; i++) {
+    sw->pheromone[i] = ACO_INIT_PHEROMONE;
+    sw->weight[i] = 1.0 / (double)ACO_OP_NUM;
+  }
+
+}
+
+/* Initialize the ACO state */
+void aco_init(aco_state_t *aco) {
+
+  if (!aco) return;
+
+  memset(aco, 0, sizeof(aco_state_t));
+
+  for (u32 i = 0; i < 5; i++) {
+    aco_swarm_init(&aco->swarms[i]);
+  }
+
+  aco->current_swarm = 0;
+  aco->current_operator = 0;
+  aco->iteration = 0;
+  aco->initialized = 1;
+  aco->enabled = 1;
+
+  aco->evaporation_rate = ACO_EVAPORATION_DEFAULT;
+  aco->alpha = ACO_ALPHA_DEFAULT;
+  aco->beta = ACO_BETA_DEFAULT;
+  aco->epsilon = ACO_EPSILON_DEFAULT;
+
+}
+
+/* Calculate selection weight for each operator in a swarm.
+   weight = pheromone^alpha * heuristic^beta
+   Heuristic is simple: more successes / more tries => higher heuristic. */
+static void aco_recalc_weights(aco_swarm_state_t *sw, double alpha, double beta) {
+
+  for (u32 i = 0; i < ACO_OP_NUM; i++) {
+    double p = sw->pheromone[i];
+    if (p < ACO_PHEROMONE_MIN) p = ACO_PHEROMONE_MIN;
+
+    /* Heuristic: success rate of this operator */
+    double h = 0.5;  /* default heuristic */
+    if (sw->op_selected[i] > 0) {
+      h = (double)sw->op_success[i] / (double)sw->op_selected[i];
+    }
+    if (h < 0.1) h = 0.1;  /* floor for exploration */
+
+    sw->weight[i] = pow(p, alpha) * pow(h, beta);
+  }
+
+}
+
+/* Roulette-wheel selection from current swarm */
+u32 aco_choose_operator(aco_state_t *aco, u64 rand_val) {
+
+  if (!aco || !aco->initialized || !aco->enabled) return 0;
+
+  aco_swarm_state_t *sw = &aco->swarms[aco->current_swarm];
+
+  /* Recalculate weights */
+  aco_recalc_weights(sw, aco->alpha, aco->beta);
+
+  /* Epsilon-greedy: random exploration */
+  double r = (double)(rand_val % 10000) / 10000.0;
+  if (r < aco->epsilon) {
+    u32 op = rand_val % ACO_OP_NUM;
+    aco->current_operator = op;
+    sw->op_selected[op]++;
+    sw->total_selected++;
+    return op;
+  }
+
+  /* Roulette wheel */
+  double total_weight = 0.0;
+  for (u32 i = 0; i < ACO_OP_NUM; i++) {
+    total_weight += sw->weight[i];
+  }
+
+  if (total_weight <= 0.0) {
+    /* Fallback uniform */
+    u32 op = rand_val % ACO_OP_NUM;
+    aco->current_operator = op;
+    sw->op_selected[op]++;
+    sw->total_selected++;
+    return op;
+  }
+
+  double dart = (double)(rand_val % 100000) / 100000.0 * total_weight;
+  double cumulative = 0.0;
+
+  for (u32 i = 0; i < ACO_OP_NUM; i++) {
+    cumulative += sw->weight[i];
+    if (dart <= cumulative) {
+      aco->current_operator = i;
+      sw->op_selected[i]++;
+      sw->total_selected++;
+      return i;
+    }
+  }
+
+  /* Fallback last */
+  u32 op = ACO_OP_NUM - 1;
+  aco->current_operator = op;
+  sw->op_selected[op]++;
+  sw->total_selected++;
+  return op;
+
+}
+
+/* Update pheromone: add reward for successful mutation */
+void aco_update(aco_state_t *aco, u32 op_index, u8 found_new) {
+
+  if (!aco || !aco->initialized || op_index >= ACO_OP_NUM) return;
+
+  aco_swarm_state_t *sw = &aco->swarms[aco->current_swarm];
+
+  if (found_new) {
+    sw->op_success[op_index]++;
+    sw->total_new_cov++;
+
+    /* Pheromone reinforcement: add reward */
+    double reward = 1.0;  /* base reward for finding new coverage */
+    sw->pheromone[op_index] += reward;
+    if (sw->pheromone[op_index] > ACO_PHEROMONE_MAX) {
+      sw->pheromone[op_index] = ACO_PHEROMONE_MAX;
+    }
+  }
+
+  aco->iteration++;
+
+  /* Periodic decay */
+  if (aco->iteration % ACO_DECAY_INTERVAL == 0) {
+    aco_decay(aco);
+  }
+
+  /* Rotate swarm periodically (every ~50000 iterations) */
+  if (aco->iteration % 50000 == 0) {
+    aco->current_swarm = (aco->current_swarm + 1) % 5;
+  }
+
+}
+
+/* Decay all pheromone values */
+void aco_decay(aco_state_t *aco) {
+
+  if (!aco || !aco->initialized) return;
+
+  for (u32 s = 0; s < 5; s++) {
+    aco_swarm_state_t *sw = &aco->swarms[s];
+    for (u32 i = 0; i < ACO_OP_NUM; i++) {
+      sw->pheromone[i] *= (1.0 - aco->evaporation_rate);
+      if (sw->pheromone[i] < ACO_PHEROMONE_MIN) {
+        sw->pheromone[i] = ACO_PHEROMONE_MIN;
+      }
+      if (sw->pheromone[i] > ACO_PHEROMONE_MAX) {
+        sw->pheromone[i] = ACO_PHEROMONE_MAX;
+      }
+    }
+  }
+
+}
+
+/* Generate a summary string for UI/logging */
+void aco_get_summary(aco_state_t *aco, char *buf, u32 max_len) {
+
+  if (!aco || !buf || max_len == 0) return;
+
+  aco_swarm_state_t *sw = &aco->swarms[aco->current_swarm];
+
+  snprintf(buf, max_len,
+           "ACO[iter=%llu swarm=%u total=%llu cov=%llu top=%u:%u/%u:%u/%u]",
+           (unsigned long long)aco->iteration,
+           aco->current_swarm,
+           (unsigned long long)sw->total_selected,
+           (unsigned long long)sw->total_new_cov,
+           (unsigned int)sw->op_selected[ACO_FLIP_1],
+           (unsigned int)sw->op_success[ACO_FLIP_1],
+           (unsigned int)sw->op_selected[ACO_ARITH_8],
+           (unsigned int)sw->op_success[ACO_ARITH_8],
+           (unsigned int)sw->op_selected[ACO_BLK_DEL],
+           (unsigned int)sw->op_success[ACO_BLK_DEL]);
+
+}
+
+/* Map an ACO operator index to concrete MUT_* operations.
+   Returns number of mutations to apply (1-4). */
+u32 aco_op_to_mut(u32 aco_op, u64 rand_val, u32 out_mut[3]) {
+
+  if (!out_mut) return 0;
+
+  /* Simple cases: 1 mutation */
+  switch (aco_op) {
+
+    case ACO_FLIP_1:
+      out_mut[0] = MUT_FLIPBIT;
+      return 1;
+
+    case ACO_FLIP_2:
+      out_mut[0] = MUT_FLIPBIT;
+      out_mut[1] = MUT_FLIPBIT;
+      return 2;
+
+    case ACO_FLIP_4:
+      out_mut[0] = MUT_FLIPBIT;
+      out_mut[1] = MUT_FLIPBIT;
+      out_mut[2] = MUT_FLIPBIT;
+      return 3;
+
+    case ACO_FLIP_8:
+      out_mut[0] = MUT_FLIP8;
+      return 1;
+
+    case ACO_FLIP_16:
+      out_mut[0] = MUT_FLIPBIT;  /* multiple flips to span 2 bytes */
+      out_mut[1] = MUT_FLIPBIT;
+      return 2;
+
+    case ACO_FLIP_32:
+      out_mut[0] = MUT_FLIPBIT;
+      out_mut[1] = MUT_FLIPBIT;
+      out_mut[2] = MUT_FLIPBIT;
+      return 3;
+
+    case ACO_ARITH_8:
+      out_mut[0] = (rand_val & 1) ? MUT_ARITH8 : MUT_ARITH8_;
+      return 1;
+
+    case ACO_ARITH_16: {
+      u8 be = rand_val & 1;
+      u8 add = (rand_val >> 1) & 1;
+      if (add) {
+        out_mut[0] = be ? MUT_ARITH16BE : MUT_ARITH16;
+      } else {
+        out_mut[0] = be ? MUT_ARITH16BE_ : MUT_ARITH16_;
+      }
+      return 1;
+    }
+
+    case ACO_ARITH_32: {
+      u8 be = rand_val & 1;
+      u8 add = (rand_val >> 1) & 1;
+      if (add) {
+        out_mut[0] = be ? MUT_ARITH32BE : MUT_ARITH32;
+      } else {
+        out_mut[0] = be ? MUT_ARITH32BE_ : MUT_ARITH32_;
+      }
+      return 1;
+    }
+
+    case ACO_INTEREST_8:
+      out_mut[0] = MUT_INTERESTING8;
+      return 1;
+
+    case ACO_INTEREST_16:
+      out_mut[0] = (rand_val & 1) ? MUT_INTERESTING16BE : MUT_INTERESTING16;
+      return 1;
+
+    case ACO_INTEREST_32:
+      out_mut[0] = (rand_val & 1) ? MUT_INTERESTING32BE : MUT_INTERESTING32;
+      return 1;
+
+    case ACO_EXTRAS: {
+      /* Pick from EXTRA_OVERWRITE, EXTRA_INSERT, AUTO variants */
+      u8 sub = rand_val % 4;
+      switch (sub) {
+        case 0: out_mut[0] = MUT_EXTRA_OVERWRITE; break;
+        case 1: out_mut[0] = MUT_EXTRA_INSERT; break;
+        case 2: out_mut[0] = MUT_AUTO_EXTRA_OVERWRITE; break;
+        case 3: out_mut[0] = MUT_AUTO_EXTRA_INSERT; break;
+      }
+      return 1;
+    }
+
+    case ACO_BLK_DEL:
+      out_mut[0] = (rand_val & 1) ? MUT_DELONE : MUT_DEL;
+      return 1;
+
+    case ACO_BLK_INS:
+      out_mut[0] = (rand_val & 1) ? MUT_CLONE_COPY : MUT_CLONE_FIXED;
+      return 1;
+
+    case ACO_BLK_OVER:
+      out_mut[0] = (rand_val & 1) ? MUT_OVERWRITE_COPY : MUT_OVERWRITE_FIXED;
+      return 1;
+
+    case ACO_SPLICE:
+      out_mut[0] = (rand_val & 1) ? MUT_SPLICE_INSERT : MUT_SPLICE_OVERWRITE;
+      return 1;
+
+    default:
+      out_mut[0] = MUT_FLIPBIT;
+      return 1;
+
+  }
+
+}
